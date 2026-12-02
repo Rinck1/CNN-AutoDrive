@@ -305,3 +305,149 @@ def count_params(model) -> int          # 参数总量
 - PyTorch LeNet-5 与上面结构完全一致（对比才公平），同样默认快速子集。
 - 鸢尾花 MLP：4→16(ReLU)→3，Adam lr=1e-3，epochs≈100（全量 150 条很快）。
 - 若 numpy 版 CNN 单轮超过 8 分钟，把默认子集降到 5000/1000 并在注释中说明。
+
+
+## 14. miniflows/transformer.py —— Vision Transformer 扩展
+
+> 在核心框架之上新增的 ViT 组件，全部由既有算子组合实现，反向自动求导。
+> 新增算子（ops）：`gelu(x)`、`concat(nodes, axis)`、`broadcast_to(x, shape)`、
+> `select(x, index, axis)`；`matmul` 支持 `(N,H,L,Dh)` 批量维。
+
+```python
+class LayerNorm(Layer):
+    def __init__(self, dim, eps=1e-5, name=None)
+    # forward: y = gamma*(x-mean)/sqrt(var+eps)+beta（沿最后一维）
+    # named_params -> [('gamma',Node), ('beta',Node)]
+
+class GELU(Layer):
+    # tanh 近似：0.5x(1+tanh(k(x+0.044715x^3)))，k=sqrt(2/pi)
+
+class MultiHeadSelfAttention(Layer):
+    def __init__(self, dim, heads, name=None)
+    # x:(N,L,D) -> (N,L,D)；Q/K/V/O 各一个 Linear
+    # last_attn: 最近一次前向的注意力权重 (N,H,L,L)，供可视化
+
+class TransformerBlock(Layer):
+    def __init__(self, dim, heads, mlp_ratio=2, name=None)
+    # Pre-LN: x = x + Attn(LN(x)); x = x + MLP(LN(x))
+
+class PatchEmbedding(Layer):
+    def __init__(self, in_channels=1, patch_size=8, dim=64, name=None)
+    # (N,C,H,W) -> (N,L,D)，L=(H/p)(W/p)
+
+class ViTRegressor(Layer):
+    def __init__(self, img_size=64, patch_size=8, dim=64, depth=3,
+                 heads=4, mlp_ratio=2, in_channels=1, name='vit')
+    # forward: patch_embed -> [CLS]+pos -> blocks -> LN -> CLS -> Linear -> Tanh
+    # attention_maps(index=0) -> (N,H,L+1,L+1)（需先 forward 一次）
+
+def build_vit(img_size=64, patch_size=8, dim=48, depth=2,
+              heads=4, mlp_ratio=2, in_channels=1) -> ViTRegressor
+    # DonkeyCar 默认配置：44,353 参数（与 CNN 38,369 同量级）
+```
+
+**broadcast_add 对齐规则补充**：`(F,)` 偏置对 4D 卷积特征图按通道维
+补成 `(1,F,1,1)`；对 3D 序列 `(N,L,D)` 及更高维按最后一维补成 `(1,...,1,F)`。
+
+
+## 15. miniflows/resnet.py —— ResNet 扩展
+
+```python
+class GroupNorm2D(Layer):
+    def __init__(self, num_channels, num_groups=8, eps=1e-5, name=None)
+    # (N,C,H,W) -> reshape (N,G,C/G,H,W) -> 组内 mean/var -> 仿射
+    # 无 running stats；训练/评估一致；named_params -> gamma/beta
+
+class BasicBlock(Layer):
+    def __init__(self, in_channels, out_channels, stride=1,
+                 num_groups=None, name=None)
+    # y = ReLU(GN(Conv3x3(ReLU(GN(Conv3x3(x))))) + shortcut(x))
+    # stride!=1 或通道变化时 shortcut = 1x1 Conv + GroupNorm
+
+class ResNetRegressor(Layer):
+    def __init__(self, in_channels=1, c0=8, widths=(8,16,32),
+                 blocks=(2,2,2), num_groups=None, name='resnet')
+    # Stem(Conv5x5 s2 + GN + ReLU) -> 3 stages -> GlobalAvgPool -> Linear -> Tanh
+
+def build_resnet(in_channels=1, c0=8, widths=(8,16,32),
+                 blocks=(2,2,2), num_groups=None) -> ResNetRegressor
+    # 默认 44,337 参数（CNN 38,369 / ViT 44,353）
+```
+
+**设计说明**：用 GroupNorm 替代 BatchNorm，因为当前 `save_model` 只保存
+`named_params()`，没有 BN running stats 的持久化；GroupNorm 无状态，
+训练/评估一致，保存/加载可逐位复现。
+
+
+## 16. miniflows/classic_cnn.py —— 经典 CNN（VGG / MobileNet）
+
+```python
+class DepthwiseConv2D(Layer):
+    def __init__(self, channels, kernel_size=3, stride=1, padding=1,
+                 init='he', name=None)
+    # W:(C,1,KH,KW)，内部调用 ops.depthwise_conv2d（向量化，非逐通道 im2col）
+
+class SeparableConv2D(Layer):
+    def __init__(self, in_channels, out_channels, kernel_size=3, stride=1,
+                 padding=1, num_groups=None, name=None)
+    # dw → GN → ReLU → 1×1 pw → GN → ReLU
+
+class VGG11(Layer):
+    def __init__(self, in_channels=1, num_classes=10, width=1.0,
+                 num_groups=None, name='vgg11')
+    # 5 个卷积块（16/32/64/64/64 × width）+ 全局平均池化 + Linear
+
+class MobileNetV1(Layer):
+    def __init__(self, in_channels=1, num_classes=10, width=1.0,
+                 num_groups=None, name='mobilenet')
+    # stem + 13 个深度可分离块 + 全局平均池化 + Linear
+
+def build_vgg11(...); def build_mobilenet_v1(...)
+def build_classic_model(name, in_channels=1, num_classes=10, width=1.0)
+    # name ∈ {'vgg11','mobilenet','resnet'}
+```
+
+新增算子：`ops.conv2d_groups(x, W, b, stride, padding, groups)`（分组卷积）、
+`ops.depthwise_conv2d(x, W, b, stride, padding)`（深度卷积，向量化）。
+
+## 17. miniflows/profiler.py —— 规模与资源分析
+
+```python
+count_params(model) -> int
+count_flops(model, input_shape, batch=1) -> (flops, macs)   # FLOPs = 2×MACs
+measure_latency(model, input_shape, batch=1, warmup=3, repeat=20)
+    # -> {'mean_ms','p95_ms','fps','batch'}
+measure_activation_bytes(model, input_shape, batch=1) -> int  # 前向峰值激活（下界）
+profile_model(model, input_shape, batch=1, nn_name='model')
+    # -> {'name','params','flops','macs','flops_human','latency_ms','p95_ms','fps','act_mb','input'}
+```
+
+FLOPs 口径（跨框架比较必须统一）：Conv = 2·N·OH·OW·F·Cg·KH·KW；Linear = 2·N·in·out；
+GroupNorm ≈ 5·N·C·H·W；Pool/激活 ≈ 1 FLOP/元素。
+
+## 18. miniflows/webui.py —— Web 实时看板 + 预测服务
+
+```python
+class TrainingDashboard:
+    def __init__(self, model=None, loss_fn=None, task='classification',
+                 class_names=None, host='127.0.0.1', port=8000,
+                 title='MiniFlows 实时训练看板', max_batches=300)
+    def start(self, block=False) -> str      # 启动服务，返回 URL
+    def stop(self); def serve_forever(self)
+    def callback(self, state) -> bool        # Trainer 回调（永远返回 False）
+    def log_batch(self, loss)                # batch 级损失
+    def set_sample(self, x, y=None)          # 热图/预测用的样本
+    def snapshot(self) -> dict               # 指标 + 权重直方图 + 梯度范数
+    def occlusion_heatmap(self, grid=8, patch_ratio=0.25) -> dict
+    def predict(self, image) -> dict          # 部署接口的 Python 侧
+
+# HTTP 路由
+GET  /               看板页面（自包含 HTML/JS，SSE）
+GET  /events         text/event-stream 推送
+GET  /api/snapshot   完整快照 JSON
+GET  /api/heatmap?grid=8  遮挡敏感性热图
+POST /predict        JSON {'image': [[...]]} -> 预测结果
+GET  /health         {'ok': True, 'epochs': N}
+```
+
+限制：仅监听 127.0.0.1；不做鉴权，适合本地演示/课程验收。
